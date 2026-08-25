@@ -1,39 +1,166 @@
 import csv
 import json
 import os
+import sys
 import threading
 import time
 from datetime import datetime
-from flask import Flask
+from flask import Flask, Response, render_template_string
 import numpy as np
 import pandas as pd
 from pybit.unified_trading import HTTP
 from ta.volatility import AverageTrueRange
 
 # ==========================================
-# RENDER PORT BINDING (FLASK HEALTH CHECK)
+# 0. WEB TERMINAL BUFFER & LOGGING
+# ==========================================
+log_buffer = []
+max_log_lines = 100  # Ekran üçin iň sonky 100 setir log
+
+
+class WebLogger:
+
+    def __init__(self):
+        self.terminal = sys.stdout
+
+    def write(self, message):
+        self.terminal.write(message)
+        if message.strip():
+            now = datetime.now().strftime("%H:%M:%S")
+            # Setirleri saklamak
+            log_buffer.append(f"[{now}] {message.strip()}")
+            if len(log_buffer) > max_log_lines:
+                log_buffer.pop(0)
+
+    def flush(self):
+        self.terminal.flush()
+
+
+sys.stdout = WebLogger()
+
+# ==========================================
+# 1. FLASK WEB SERVER (TERMINAL DASHBOARD)
 # ==========================================
 app = Flask(__name__)
 
+HTML_TEMPLATE = """
+<!DOCTYPE html>
+<html lang="tk">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>SMC Trading Bot - Live Terminal</title>
+    <style>
+        body {
+            background-color: #0d1117;
+            color: #c9d1d9;
+            font-family: 'Courier New', Courier, monospace;
+            padding: 20px;
+            margin: 0;
+        }
+        .header {
+            background: #161b22;
+            padding: 15px 20px;
+            border-radius: 6px;
+            border: 1px solid #30363d;
+            margin-bottom: 20px;
+        }
+        h2 { color: #58a6ff; margin: 0 0 10px 0; font-size: 20px; }
+        .status-badge {
+            display: inline-block;
+            background: #238636;
+            color: white;
+            padding: 3px 8px;
+            border-radius: 4px;
+            font-size: 12px;
+            font-weight: bold;
+        }
+        #terminal {
+            background-color: #010409;
+            border: 1px solid #30363d;
+            border-radius: 6px;
+            padding: 15px;
+            height: 70vh;
+            overflow-y: auto;
+            white-space: pre-wrap;
+            font-size: 13px;
+            line-height: 1.5;
+            box-shadow: inset 0 0 10px rgba(0,0,0,0.8);
+        }
+        .log-line { margin-bottom: 4px; border-bottom: 1px solid #161b22; padding-bottom: 2px; }
+        .highlight-green { color: #3fb950; font-weight: bold; }
+        .highlight-red { color: #f85149; font-weight: bold; }
+        .highlight-yellow { color: #d29922; }
+        .highlight-blue { color: #58a6ff; }
+    </style>
+</head>
+<body>
+    <div class="header">
+        <h2>🚀 DOGEUSDT SMC Multi-Timeframe Bot (20X)</h2>
+        <div>Status: <span class="status-badge">RUNNING / LIVE LOGS</span></div>
+    </div>
+    
+    <div id="terminal"></div>
+
+    <script>
+        function fetchLogs() {
+            fetch('/api/logs')
+                .then(response => response.json())
+                .then(data => {
+                    const term = document.getElementById('terminal');
+                    term.innerHTML = '';
+                    data.logs.forEach(line => {
+                        let div = document.createElement('div');
+                        div.className = 'log-line';
+                        
+                        // Terminal reňkleri
+                        if (line.includes('BUY') || line.includes('BULLISH') || line.includes('OPENED')) {
+                            div.innerHTML = `<span class="highlight-green">${line}</span>`;
+                        } else if (line.includes('SELL') || line.includes('BEARISH') || line.includes('ÝAPYLDY')) {
+                            div.innerHTML = `<span class="highlight-red">${line}</span>`;
+                        } else if (line.includes('ÄDIM') || line.includes('BAHA:')) {
+                            div.innerHTML = `<span class="highlight-blue">${line}</span>`;
+                        } else if (line.includes('IN LONG') || line.includes('IN SHORT')) {
+                            div.innerHTML = `<span class="highlight-yellow">${line}</span>`;
+                        } else {
+                            div.textContent = line;
+                        }
+                        term.appendChild(div);
+                    });
+                    term.scrollTop = term.scrollHeight;
+                })
+                .catch(err => console.error("Logs update error:", err));
+        }
+
+        setInterval(fetchLogs, 3000);
+        fetchLogs();
+    </script>
+</body>
+</html>
+"""
+
 
 @app.route("/")
-def health_check():
-    return "Trading Bot is running alive!", 200
+def index():
+    return render_template_string(HTML_TEMPLATE)
+
+
+@app.route("/api/logs")
+def get_logs():
+    return {"logs": log_buffer}
 
 
 def run_flask():
-    # Render PORT üýtgetgichini berýär, tapmasa 10000 ulanýar
     port = int(os.environ.get("PORT", 10000))
     app.run(host="0.0.0.0", port=port)
 
 
-# Flask-y arka fonda (Thread) başlatmak
 flask_thread = threading.Thread(target=run_flask)
 flask_thread.daemon = True
 flask_thread.start()
 
 # ==========================================
-# 1. API WE SAZLAMALAR (DOGEUSDT Futures 20X)
+# 2. API WE SAZLAMALAR (DOGEUSDT Futures 20X)
 # ==========================================
 API_KEY = os.environ.get("BYBIT_API_KEY", "wambH6rqNILcWnDPdq")
 API_SECRET = os.environ.get("BYBIT_API_SECRET", "VFrw9sdY4ngQVHczpxhqEGyQLWDOBpeWaH51")
@@ -74,7 +201,7 @@ take_profit_price = 0.0
 
 
 # ==========================================
-# 2. LOG WE STATE MEHANIZMLERI
+# 3. LOG WE STATE MEHANIZMLERI
 # ==========================================
 def init_csv_file():
     if not os.path.exists(CSV_FILE):
@@ -148,7 +275,7 @@ def load_position_from_json():
                 take_profit_price = data.get("take_profit_price", 0.0)
                 if in_position:
                     print(
-                        f"\n[INFO] Faýldan dikeldildi: {position_type} Entry: ${entry_price}\n"
+                        f"[INFO] Faýldan dikeldildi: {position_type} Entry: ${entry_price}"
                     )
         except Exception as e:
             print(f"JSON okamakda ýalňyşlyk: {e}")
@@ -185,7 +312,7 @@ def check_real_position():
 
 
 # ==========================================
-# 3. ADVANCED SMC ENGINE (HTF + LTF Structure)
+# 4. ADVANCED SMC ENGINE (HTF + LTF Structure) - Oňki Logika
 # ==========================================
 def fetch_klines(interval, limit=200):
     response = session.get_kline(
@@ -366,7 +493,7 @@ def open_position(current_price, atr, side):
     global in_position, position_type, entry_price, stop_loss_price, take_profit_price
 
     usdt_bal = get_usdt_balance()
-    print(f"\n[BALANS] Balansyňyz: ${usdt_bal:.2f} USDT")
+    print(f"[BALANS] Balansyňyz: ${usdt_bal:.2f} USDT")
 
     if usdt_bal < 0.5:
         print(f"[ÝALŇYŞLYK] Ýeterlik balans ýok: ${usdt_bal:.2f} USDT")
@@ -404,20 +531,14 @@ def open_position(current_price, atr, side):
 
         save_position_to_json()
 
-        print("\n" + "=" * 65)
         print(
-            f"   [>>> {SYMBOL} SMC {position_type} ORDER OPENED ({LEVERAGE}X) <<<]"
+            f"[>>> {SYMBOL} SMC {position_type} ORDER OPENED ({LEVERAGE}X) <<<]"
         )
-        print(f"   Giriş Bahasy     : ${current_price:.5f}")
-        print(
-            f"   Möçber (DOGE)    : {doge_qty} DOGE (~${doge_qty * current_price:.2f} USDT)"
-        )
-        print(f"   Stop-Loss (SL)   : ${stop_loss_price:.5f}")
-        print(f"   Take-Profit (TP) : ${take_profit_price:.5f}")
-        print("=" * 65 + "\n")
+        print(f"Entry: ${current_price:.5f} | Qty: {doge_qty} DOGE")
+        print(f"SL: ${stop_loss_price:.5f} | TP: ${take_profit_price:.5f}")
 
     except Exception as e:
-        print(f"\nPozisiýa açmakda ýalňyşlyk: {e}")
+        print(f"Pozisiýa açmakda ýalňyşlyk: {e}")
 
 
 def close_position(current_price, reason="SMC Invalidation"):
@@ -452,14 +573,10 @@ def close_position(current_price, reason="SMC Invalidation"):
                 margin_used = usdt_bal * 0.20
                 profit_usdt = margin_used * (profit_pct / 100)
 
-                print("\n" + "=" * 65)
-                print(f"   [>>> {SYMBOL} {position_type} POZISIÝA ÝAPYLDY <<<]")
-                print(f"   Sebäbi           : {reason}")
-                print(f"   Çykyş Bahasy     : ${current_price:.5f}")
+                print(f"[>>> {SYMBOL} {position_type} POZISIÝA ÝAPYLDY <<<]")
                 print(
-                    f"   Netije (P/L)     : ~%{profit_pct:.2f} ({profit_usdt:.2f} USDT)"
+                    f"Sebäbi: {reason} | Exit: ${current_price:.5f} | P/L: {profit_pct:.2f}% ({profit_usdt:.2f} USDT)"
                 )
-                print("=" * 65 + "\n")
 
                 log_trade_to_csv(
                     SYMBOL,
@@ -479,16 +596,16 @@ def close_position(current_price, reason="SMC Invalidation"):
 
                 save_position_to_json()
     except Exception as e:
-        print(f"\nPozisiýany ýapmakda ýalňyşlyk: {e}")
+        print(f"Pozisiýany ýapmakda ýalňyşlyk: {e}")
 
 
 # ==========================================
-# 4. MAIN LOOP
+# 5. MAIN BOT LOOP
 # ==========================================
 if __name__ == "__main__":
-    print("=========================================================")
+    print(f"=========================================================")
     print(f"   {SYMBOL} SMC Multi-Timeframe Engine (20X LEVERAGE)")
-    print("=========================================================\n")
+    print(f"=========================================================\n")
 
     init_csv_file()
     load_position_from_json()
@@ -526,7 +643,7 @@ if __name__ == "__main__":
                 pos_info = "DISCIPLINED WAIT"
 
             print(
-                f"\n--- [ ÄDIM #{step} | {datetime.now().strftime('%H:%M:%S')} ] ---"
+                f"--- [ ÄDIM #{step} | {datetime.now().strftime('%H:%M:%S')} ] ---"
             )
             print(f"BAHA: ${current_price:.5f} | STATUS: {state}")
             print(
@@ -536,12 +653,12 @@ if __name__ == "__main__":
                 f"Swing High: ${details.get('swing_high'):.5f} | Swing Low: ${details.get('swing_low'):.5f}"
             )
             print(
-                f"Bullish Conditions -> BOS: {details.get('bos_bull')} | FVG: {details.get('fvg_bull')} | OB: {details.get('ob_bull')}"
+                f"Bullish -> BOS: {details.get('bos_bull')} | FVG: {details.get('fvg_bull')} | OB: {details.get('ob_bull')}"
             )
             print(
-                f"Bearish Conditions -> BOS: {details.get('bos_bear')} | FVG: {details.get('fvg_bear')} | OB: {details.get('ob_bear')}"
+                f"Bearish -> BOS: {details.get('bos_bear')} | FVG: {details.get('fvg_bear')} | OB: {details.get('ob_bear')}"
             )
-            print(f"Pozisiýa Ýagdaýy: {pos_info}")
+            print(f"Pozisiýa Ýagdaýy: {pos_info}\n")
 
             if not in_position:
                 if long_signal:
