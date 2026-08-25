@@ -1,23 +1,47 @@
 import csv
 import json
 import os
+import threading
 import time
 from datetime import datetime
+from flask import Flask
 import numpy as np
 import pandas as pd
 from pybit.unified_trading import HTTP
 from ta.volatility import AverageTrueRange
 
 # ==========================================
+# RENDER PORT BINDING (FLASK HEALTH CHECK)
+# ==========================================
+app = Flask(__name__)
+
+
+@app.route("/")
+def health_check():
+    return "Trading Bot is running alive!", 200
+
+
+def run_flask():
+    # Render PORT üýtgetgichini berýär, tapmasa 10000 ulanýar
+    port = int(os.environ.get("PORT", 10000))
+    app.run(host="0.0.0.0", port=port)
+
+
+# Flask-y arka fonda (Thread) başlatmak
+flask_thread = threading.Thread(target=run_flask)
+flask_thread.daemon = True
+flask_thread.start()
+
+# ==========================================
 # 1. API WE SAZLAMALAR (DOGEUSDT Futures 20X)
 # ==========================================
-API_KEY = "wambH6rqNILcWnDPdq"
-API_SECRET = "VFrw9sdY4ngQVHczpxhqEGyQLWDOBpeWaH51"
+API_KEY = os.environ.get("BYBIT_API_KEY", "wambH6rqNILcWnDPdq")
+API_SECRET = os.environ.get("BYBIT_API_SECRET", "VFrw9sdY4ngQVHczpxhqEGyQLWDOBpeWaH51")
 
 USE_TESTNET = False
 SYMBOL = "DOGEUSDT"
 CATEGORY = "linear"
-LEVERAGE = "20"  # 20x Leweraj bellenildi
+LEVERAGE = "20"
 
 JSON_FILE = "position_state.json"
 CSV_FILE = "trades_history.csv"
@@ -73,9 +97,7 @@ def init_csv_file():
             print(f"CSV döretmekde ýalňyşlyk: {e}")
 
 
-def log_trade_to_csv(
-    symbol, pos_type, entry_p, exit_p, profit_pct, profit_usdt, reason
-):
+def log_trade_to_csv(symbol, pos_type, entry_p, exit_p, profit_pct, profit_usdt, reason):
     init_csv_file()
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     try:
@@ -193,9 +215,7 @@ def analyze_smc_setup():
         # 1. High Timeframe (1H Trend)
         df_1h = fetch_klines(interval="60", limit=50)
         htf_sma = df_1h["close"].rolling(20).mean().iloc[-1]
-        htf_trend = (
-            "BULLISH" if df_1h["close"].iloc[-1] > htf_sma else "BEARISH"
-        )
+        htf_trend = "BULLISH" if df_1h["close"].iloc[-1] > htf_sma else "BEARISH"
 
         # 2. LTF (5M Analiz)
         df = fetch_klines(interval="5", limit=200)
@@ -212,14 +232,18 @@ def analyze_smc_setup():
         high_volume = df["volume"].iloc[-1] > df["vol_sma"].iloc[-1]
 
         # Fractal Swing High / Low (5 candles window)
-        swing_highs = df["high"][(df["high"] > df["high"].shift(1)) & 
-                                 (df["high"] > df["high"].shift(2)) & 
-                                 (df["high"] > df["high"].shift(-1)) & 
-                                 (df["high"] > df["high"].shift(-2))]
-        swing_lows = df["low"][(df["low"] < df["low"].shift(1)) & 
-                               (df["low"] < df["low"].shift(2)) & 
-                               (df["low"] < df["low"].shift(-1)) & 
-                               (df["low"] < df["low"].shift(-2))]
+        swing_highs = df["high"][
+            (df["high"] > df["high"].shift(1))
+            & (df["high"] > df["high"].shift(2))
+            & (df["high"] > df["high"].shift(-1))
+            & (df["high"] > df["high"].shift(-2))
+        ]
+        swing_lows = df["low"][
+            (df["low"] < df["low"].shift(1))
+            & (df["low"] < df["low"].shift(2))
+            & (df["low"] < df["low"].shift(-1))
+            & (df["low"] < df["low"].shift(-2))
+        ]
 
         last_swing_high = (
             swing_highs.iloc[-1]
@@ -248,7 +272,7 @@ def analyze_smc_setup():
             df["close"].iloc[-1] < df["open"].iloc[-1]
         )
 
-        # Signallar (HTF Trend bilen utgaşdyrylan)
+        # Signallar
         long_signal = (
             bos_bullish
             and (fvg_bullish or ob_bullish)
@@ -262,7 +286,6 @@ def analyze_smc_setup():
             and htf_trend == "BEARISH"
         )
 
-        # Terminal Metrikasy
         analysis_details = {
             "htf_trend": htf_trend,
             "swing_high": last_swing_high,
@@ -310,7 +333,7 @@ def get_usdt_balance():
 
 def calculate_smc_sl_tp(current_price, atr, side):
     sl_distance = 1.2 * atr
-    tp_distance = 2.5 * atr  # Risk/Reward 1:2.08
+    tp_distance = 2.5 * atr
 
     if side == "Buy":
         sl = round(current_price - sl_distance, 5)
@@ -349,7 +372,7 @@ def open_position(current_price, atr, side):
         print(f"[ÝALŇYŞLYK] Ýeterlik balans ýok: ${usdt_bal:.2f} USDT")
         return
 
-    trade_margin = usdt_bal * 0.20  # 20% Kapital Tawy (Strict Risk)
+    trade_margin = usdt_bal * 0.20
     position_value_usd = trade_margin * int(LEVERAGE)
 
     MIN_ORDER_VALUE_USD = 5.5
@@ -460,71 +483,85 @@ def close_position(current_price, reason="SMC Invalidation"):
 
 
 # ==========================================
-# 4. MAIN LOOP (FULL TERMINAL DASHBOARD)
+# 4. MAIN LOOP
 # ==========================================
-print("=========================================================")
-print(f"   {SYMBOL} SMC Multi-Timeframe Engine (20X LEVERAGE)")
-print("=========================================================\n")
+if __name__ == "__main__":
+    print("=========================================================")
+    print(f"   {SYMBOL} SMC Multi-Timeframe Engine (20X LEVERAGE)")
+    print("=========================================================\n")
 
-init_csv_file()
-load_position_from_json()
+    init_csv_file()
+    load_position_from_json()
 
-step = 1
-while True:
-    try:
-        check_real_position()
+    step = 1
+    while True:
+        try:
+            check_real_position()
 
-        (
-            current_price,
-            atr,
-            long_signal,
-            short_signal,
-            state,
-            details,
-        ) = analyze_smc_setup()
+            (
+                current_price,
+                atr,
+                long_signal,
+                short_signal,
+                state,
+                details,
+            ) = analyze_smc_setup()
 
-        if current_price is None:
-            time.sleep(5)
-            continue
+            if current_price is None:
+                time.sleep(5)
+                continue
 
-        lev_num = int(LEVERAGE)
-        if in_position:
-            if position_type == "LONG":
-                profit_pct = (
-                    (current_price - entry_price) / entry_price
-                ) * 100 * lev_num
+            lev_num = int(LEVERAGE)
+            if in_position:
+                if position_type == "LONG":
+                    profit_pct = (
+                        (current_price - entry_price) / entry_price
+                    ) * 100 * lev_num
+                else:
+                    profit_pct = (
+                        (entry_price - current_price) / entry_price
+                    ) * 100 * lev_num
+                pos_info = f"IN {position_type} | Entry: ${entry_price:.5f} | SL: ${stop_loss_price:.5f} | TP: ${take_profit_price:.5f} | P/L: {profit_pct:.2f}%"
             else:
-                profit_pct = (
-                    (entry_price - current_price) / entry_price
-                ) * 100 * lev_num
-            pos_info = f"IN {position_type} | Entry: ${entry_price:.5f} | SL: ${stop_loss_price:.5f} | TP: ${take_profit_price:.5f} | P/L: {profit_pct:.2f}%"
-        else:
-            pos_info = "DISCIPLINED WAIT"
+                pos_info = "DISCIPLINED WAIT"
 
-        # Detailed Terminal Output
-        print(f"\n--- [ ÄDIM #{step} | {datetime.now().strftime('%H:%M:%S')} ] ---")
-        print(f"BAHA: ${current_price:.5f} | STATUS: {state}")
-        print(f"1H Trend: {details.get('htf_trend')} | ATR: {atr:.5f} | Vol High: {details.get('high_vol')}")
-        print(f"Swing High: ${details.get('swing_high'):.5f} | Swing Low: ${details.get('swing_low'):.5f}")
-        print(f"Bullish Conditions -> BOS: {details.get('bos_bull')} | FVG: {details.get('fvg_bull')} | OB: {details.get('ob_bull')}")
-        print(f"Bearish Conditions -> BOS: {details.get('bos_bear')} | FVG: {details.get('fvg_bear')} | OB: {details.get('ob_bear')}")
-        print(f"Pozisiýa Ýagdaýy: {pos_info}")
+            print(
+                f"\n--- [ ÄDIM #{step} | {datetime.now().strftime('%H:%M:%S')} ] ---"
+            )
+            print(f"BAHA: ${current_price:.5f} | STATUS: {state}")
+            print(
+                f"1H Trend: {details.get('htf_trend')} | ATR: {atr:.5f} | Vol High: {details.get('high_vol')}"
+            )
+            print(
+                f"Swing High: ${details.get('swing_high'):.5f} | Swing Low: ${details.get('swing_low'):.5f}"
+            )
+            print(
+                f"Bullish Conditions -> BOS: {details.get('bos_bull')} | FVG: {details.get('fvg_bull')} | OB: {details.get('ob_bull')}"
+            )
+            print(
+                f"Bearish Conditions -> BOS: {details.get('bos_bear')} | FVG: {details.get('fvg_bear')} | OB: {details.get('ob_bear')}"
+            )
+            print(f"Pozisiýa Ýagdaýy: {pos_info}")
 
-        if not in_position:
-            if long_signal:
-                open_position(current_price, atr, side="Buy")
-            elif short_signal:
-                open_position(current_price, atr, side="Sell")
+            if not in_position:
+                if long_signal:
+                    open_position(current_price, atr, side="Buy")
+                elif short_signal:
+                    open_position(current_price, atr, side="Sell")
 
-        elif in_position:
-            if position_type == "LONG" and short_signal:
-                close_position(current_price, reason="SMC Bearish Structure Shift")
-            elif position_type == "SHORT" and long_signal:
-                close_position(current_price, reason="SMC Bullish Structure Shift")
+            elif in_position:
+                if position_type == "LONG" and short_signal:
+                    close_position(
+                        current_price, reason="SMC Bearish Structure Shift"
+                    )
+                elif position_type == "SHORT" and long_signal:
+                    close_position(
+                        current_price, reason="SMC Bullish Structure Shift"
+                    )
 
-        step += 1
-        time.sleep(10)  # Terminal maglumatlary 10 sekuntda bir täzelenýär
+            step += 1
+            time.sleep(10)
 
-    except Exception as e:
-        print(f"Sikl ýalňyşlygy: {e}")
-        time.sleep(5)
+        except Exception as e:
+            print(f"Sikl ýalňyşlygy: {e}")
+            time.sleep(5)

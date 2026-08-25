@@ -1,0 +1,4 @@
+position_state.json
+trades_history.csv
+__pycache__/
+*.pyc

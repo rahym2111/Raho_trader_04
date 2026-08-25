@@ -2,3 +2,4 @@ pybit
 pandas
 numpy
 ta
+flask
