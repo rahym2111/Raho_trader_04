@@ -1,16 +1,15 @@
-import threading
+import csv
+import json
+import os
 import time
-from flask import Flask, render_template, jsonify
+from datetime import datetime
+import numpy as np
 import pandas as pd
 from pybit.unified_trading import HTTP
-from ta.momentum import RSIIndicator
-from ta.trend import EMAIndicator
 from ta.volatility import AverageTrueRange
 
-app = Flask(__name__)
-
 # ==========================================
-# API WE SAZLAMALAR (DOGEUSDT Futures)
+# 1. API WE SAZLAMALAR (DOGEUSDT Futures 20X)
 # ==========================================
 API_KEY = "wambH6rqNILcWnDPdq"
 API_SECRET = "VFrw9sdY4ngQVHczpxhqEGyQLWDOBpeWaH51"
@@ -18,110 +17,283 @@ API_SECRET = "VFrw9sdY4ngQVHczpxhqEGyQLWDOBpeWaH51"
 USE_TESTNET = False
 SYMBOL = "DOGEUSDT"
 CATEGORY = "linear"
+LEVERAGE = "20"  # 20x Leweraj bellenildi
+
+JSON_FILE = "position_state.json"
+CSV_FILE = "trades_history.csv"
 
 session = HTTP(
     testnet=USE_TESTNET,
     api_key=API_KEY,
     api_secret=API_SECRET,
     domain="bytick",
-    timeout=10,
+    recv_window=20000,
+    timeout=15,
 )
 
+# Leweraj sazlamasy
 try:
     session.set_leverage(
-        category=CATEGORY, symbol=SYMBOL, buyLeverage="10", sellLeverage="10"
+        category=CATEGORY,
+        symbol=SYMBOL,
+        buyLeverage=LEVERAGE,
+        sellLeverage=LEVERAGE,
     )
 except Exception:
     pass
 
-# Global maglumat saklaýjylar (Web interfeýs üçin)
-bot_status = {
-    "symbol": SYMBOL,
-    "current_price": 0.0,
-    "rsi": 0.0,
-    "state": "GARAŞYLÝAR",
-    "in_position": False,
-    "position_type": None,
-    "entry_price": 0.0,
-    "stop_loss": 0.0,
-    "take_profit": 0.0,
-    "pnl_pct": 0.0,
-    "trades_history": [],  # Ýapylan sdelkalar
-}
+in_position = False
+position_type = None  # "LONG" ýa-da "SHORT"
+entry_price = 0.0
+stop_loss_price = 0.0
+take_profit_price = 0.0
 
 
-def analyze_market():
-    """Gowulandyrylan Analiz: EMA 9/21, EMA 200 (Trend), RSI, Volume, ATR."""
+# ==========================================
+# 2. LOG WE STATE MEHANIZMLERI
+# ==========================================
+def init_csv_file():
+    if not os.path.exists(CSV_FILE):
+        try:
+            with open(CSV_FILE, mode="w", newline="", encoding="utf-8") as f:
+                writer = csv.writer(f)
+                writer.writerow(
+                    [
+                        "Sene/Wagt",
+                        "Pair",
+                        "Görnüşi",
+                        "Giriş Bahasy",
+                        "Çykyş Bahasy",
+                        "P/L (%)",
+                        "Peýda (USDT)",
+                        "Sebäbi",
+                    ]
+                )
+        except Exception as e:
+            print(f"CSV döretmekde ýalňyşlyk: {e}")
+
+
+def log_trade_to_csv(
+    symbol, pos_type, entry_p, exit_p, profit_pct, profit_usdt, reason
+):
+    init_csv_file()
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        with open(CSV_FILE, mode="a", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow(
+                [
+                    now_str,
+                    symbol,
+                    pos_type,
+                    f"{entry_p:.5f}",
+                    f"{exit_p:.5f}",
+                    f"{profit_pct:.2f}%",
+                    f"{profit_usdt:.2f}",
+                    reason,
+                ]
+            )
+        print(f"[LOG] Zdelka taryhy {CSV_FILE} faýlyna ýazyldy.")
+    except Exception as e:
+        print(f"CSV ýazgy ýalňyşlygy: {e}")
+
+
+def save_position_to_json():
+    data = {
+        "in_position": in_position,
+        "position_type": position_type,
+        "entry_price": entry_price,
+        "stop_loss_price": stop_loss_price,
+        "take_profit_price": take_profit_price,
+    }
+    try:
+        with open(JSON_FILE, "w") as f:
+            json.dump(data, f, indent=4)
+    except Exception as e:
+        print(f"JSON ýazgy ýalňyşlygy: {e}")
+
+
+def load_position_from_json():
+    global in_position, position_type, entry_price, stop_loss_price, take_profit_price
+    if os.path.exists(JSON_FILE):
+        try:
+            with open(JSON_FILE, "r") as f:
+                data = json.load(f)
+                in_position = data.get("in_position", False)
+                position_type = data.get("position_type", None)
+                entry_price = data.get("entry_price", 0.0)
+                stop_loss_price = data.get("stop_loss_price", 0.0)
+                take_profit_price = data.get("take_profit_price", 0.0)
+                if in_position:
+                    print(
+                        f"\n[INFO] Faýldan dikeldildi: {position_type} Entry: ${entry_price}\n"
+                    )
+        except Exception as e:
+            print(f"JSON okamakda ýalňyşlyk: {e}")
+
+
+def check_real_position():
+    global in_position, position_type, entry_price, stop_loss_price, take_profit_price
+    try:
+        res = session.get_positions(category=CATEGORY, symbol=SYMBOL)
+        pos_list = res["result"]["list"]
+        for p in pos_list:
+            size = float(p["size"])
+            if size > 0:
+                in_position = True
+                position_type = "LONG" if p["side"] == "Buy" else "SHORT"
+                entry_price = float(p["avgPrice"])
+                stop_loss_price = float(p.get("stopLoss", 0.0))
+                take_profit_price = float(p.get("takeProfit", 0.0))
+                save_position_to_json()
+                return True
+
+        if in_position:
+            in_position = False
+            position_type = None
+            entry_price = 0.0
+            stop_loss_price = 0.0
+            take_profit_price = 0.0
+            save_position_to_json()
+
+        return False
+    except Exception as e:
+        print(f"[BYTICK BIRIKME ÝALŇYŞLYGY] Pozisiýa barlanyp bilinmedi: {e}")
+        return in_position
+
+
+# ==========================================
+# 3. ADVANCED SMC ENGINE (HTF + LTF Structure)
+# ==========================================
+def fetch_klines(interval, limit=200):
     response = session.get_kline(
-        category=CATEGORY, symbol=SYMBOL, interval="3", limit=200
+        category=CATEGORY, symbol=SYMBOL, interval=interval, limit=limit
     )
-    df = pd.DataFrame(response["result"]["list"]).iloc[:, :6]
-    df.columns = ["timestamp", "open", "high", "low", "close", "volume"]
+    df = pd.DataFrame(
+        response["result"]["list"],
+        columns=[
+            "timestamp",
+            "open",
+            "high",
+            "low",
+            "close",
+            "volume",
+            "turnover",
+        ],
+    )
     df[["open", "high", "low", "close", "volume"]] = df[
         ["open", "high", "low", "close", "volume"]
     ].astype(float)
-    df = df.iloc[::-1].reset_index(drop=True)
+    df = df.sort_values("timestamp", ascending=True).reset_index(drop=True)
+    return df
 
-    current_price = df["close"].iloc[-1]
-    current_volume = df["volume"].iloc[-1]
-    avg_volume = df["volume"].iloc[-20:].mean()
 
-    # Indikatorlar
-    rsi = RSIIndicator(close=df["close"], window=14).rsi().iloc[-1]
-    ema_fast = (
-        EMAIndicator(close=df["close"], window=9).ema_indicator().iloc[-1]
-    )
-    ema_slow = (
-        EMAIndicator(close=df["close"], window=21).ema_indicator().iloc[-1]
-    )
-    ema_trend = (
-        EMAIndicator(close=df["close"], window=200).ema_indicator().iloc[-1]
-    )
-    atr = (
-        AverageTrueRange(
-            high=df["high"], low=df["low"], close=df["close"], window=14
+def analyze_smc_setup():
+    try:
+        # 1. High Timeframe (1H Trend)
+        df_1h = fetch_klines(interval="60", limit=50)
+        htf_sma = df_1h["close"].rolling(20).mean().iloc[-1]
+        htf_trend = (
+            "BULLISH" if df_1h["close"].iloc[-1] > htf_sma else "BEARISH"
         )
-        .average_true_range()
-        .iloc[-1]
-    )
 
-    recent_high = df["high"].iloc[-12:-2].max()
-    recent_low = df["low"].iloc[-12:-2].min()
+        # 2. LTF (5M Analiz)
+        df = fetch_klines(interval="5", limit=200)
+        current_price = df["close"].iloc[-1]
 
-    is_bos_up = current_price > recent_high
-    is_bos_down = current_price < recent_low
-    prev_close = df["close"].iloc[-2]
+        # ATR
+        df["atr"] = AverageTrueRange(
+            high=df["high"], low=df["low"], close=df["close"], window=14
+        ).average_true_range()
+        atr = df["atr"].iloc[-1]
 
-    # Trend Filtri (EMA 200 üstünde bolsa diňe LONG, aşagynda SHORT)
-    is_main_uptrend = current_price > ema_trend
-    is_main_downtrend = current_price < ema_trend
+        # Volume confirmation
+        df["vol_sma"] = df["volume"].rolling(window=20).mean()
+        high_volume = df["volume"].iloc[-1] > df["vol_sma"].iloc[-1]
 
-    # Göwrüm Tassyklamasy (Volume Breakout)
-    has_volume = current_volume > avg_volume
+        # Fractal Swing High / Low (5 candles window)
+        swing_highs = df["high"][(df["high"] > df["high"].shift(1)) & 
+                                 (df["high"] > df["high"].shift(2)) & 
+                                 (df["high"] > df["high"].shift(-1)) & 
+                                 (df["high"] > df["high"].shift(-2))]
+        swing_lows = df["low"][(df["low"] < df["low"].shift(1)) & 
+                               (df["low"] < df["low"].shift(2)) & 
+                               (df["low"] < df["low"].shift(-1)) & 
+                               (df["low"] < df["low"].shift(-2))]
 
-    is_green_impulse = (current_price > prev_close) and (ema_fast > ema_slow)
-    is_red_impulse = (current_price < prev_close) and (ema_fast < ema_slow)
+        last_swing_high = (
+            swing_highs.iloc[-1]
+            if len(swing_highs) > 0
+            else df["high"].iloc[-30:-5].max()
+        )
+        last_swing_low = (
+            swing_lows.iloc[-1]
+            if len(swing_lows) > 0
+            else df["low"].iloc[-30:-5].min()
+        )
 
-    # Berk Signallar
-    long_signal = (
-        (is_bos_up or is_green_impulse)
-        and (42 <= rsi <= 68)
-        and is_main_uptrend
-        and has_volume
-    )
-    short_signal = (
-        (is_bos_down or is_red_impulse)
-        and (32 <= rsi <= 58)
-        and is_main_downtrend
-        and has_volume
-    )
+        # BOS (Break of Structure)
+        bos_bullish = current_price > last_swing_high
+        bos_bearish = current_price < last_swing_low
 
-    state = (
-        "STRONG BULLISH (LONG)"
-        if long_signal
-        else ("STRONG BEARISH (SHORT)" if short_signal else "WAITING")
-    )
-    return current_price, rsi, atr, long_signal, short_signal, state
+        # FVG (Fair Value Gap)
+        fvg_bullish = df["low"].iloc[-1] > df["high"].iloc[-3]
+        fvg_bearish = df["high"].iloc[-1] < df["low"].iloc[-3]
+
+        # Order Block Confirmation
+        ob_bullish = (df["close"].iloc[-2] < df["open"].iloc[-2]) and (
+            df["close"].iloc[-1] > df["open"].iloc[-1]
+        )
+        ob_bearish = (df["close"].iloc[-2] > df["open"].iloc[-2]) and (
+            df["close"].iloc[-1] < df["open"].iloc[-1]
+        )
+
+        # Signallar (HTF Trend bilen utgaşdyrylan)
+        long_signal = (
+            bos_bullish
+            and (fvg_bullish or ob_bullish)
+            and high_volume
+            and htf_trend == "BULLISH"
+        )
+        short_signal = (
+            bos_bearish
+            and (fvg_bearish or ob_bearish)
+            and high_volume
+            and htf_trend == "BEARISH"
+        )
+
+        # Terminal Metrikasy
+        analysis_details = {
+            "htf_trend": htf_trend,
+            "swing_high": last_swing_high,
+            "swing_low": last_swing_low,
+            "bos_bull": bos_bullish,
+            "bos_bear": bos_bearish,
+            "fvg_bull": fvg_bullish,
+            "fvg_bear": fvg_bearish,
+            "ob_bull": ob_bullish,
+            "ob_bear": ob_bearish,
+            "high_vol": high_volume,
+        }
+
+        state = (
+            "SMC BULLISH ENTRY"
+            if long_signal
+            else ("SMC BEARISH ENTRY" if short_signal else "SETUP YOK / GARASYYAR")
+        )
+
+        return (
+            current_price,
+            atr,
+            long_signal,
+            short_signal,
+            state,
+            analysis_details,
+        )
+
+    except Exception as e:
+        print(f"[SMC ANALIZ ÝALŇYŞLYGY]: {e}")
+        return None, None, False, False, "ERROR", {}
 
 
 def get_usdt_balance():
@@ -136,28 +308,57 @@ def get_usdt_balance():
     return 0.0
 
 
-def open_position(current_price, atr, side):
-    global bot_status
-    usdt_bal = get_usdt_balance()
-
-    if usdt_bal < 0.5:
-        return
-
-    trade_margin = usdt_bal * 0.80
-    position_value_usd = trade_margin * 10
-    doge_qty = int(position_value_usd / current_price)
-
-    if doge_qty < 10:
-        doge_qty = 10
+def calculate_smc_sl_tp(current_price, atr, side):
+    sl_distance = 1.2 * atr
+    tp_distance = 2.5 * atr  # Risk/Reward 1:2.08
 
     if side == "Buy":
-        sl = round(current_price - (1.2 * atr), 5)
-        tp = round(current_price + (2.4 * atr), 5)
-        pos_title = "LONG"
+        sl = round(current_price - sl_distance, 5)
+        tp = round(current_price + tp_distance, 5)
     else:
-        sl = round(current_price + (1.2 * atr), 5)
-        tp = round(current_price - (2.4 * atr), 5)
-        pos_title = "SHORT"
+        sl = round(current_price + sl_distance, 5)
+        tp = round(current_price - tp_distance, 5)
+
+    return sl, tp
+
+
+def set_position_sl_tp(side, sl, tp):
+    try:
+        session.set_trading_stop(
+            category=CATEGORY,
+            symbol=SYMBOL,
+            takeProfit=str(tp),
+            stopLoss=str(sl),
+            tpTriggerBy="LastPrice",
+            slTriggerBy="LastPrice",
+            tpslMode="Full",
+            positionIdx=0,
+        )
+        print(f"[SL/TP SET] 20X Leweraj SL: ${sl} | TP: ${tp} bellenildi.")
+    except Exception as e:
+        print(f"[SL/TP ÝALŇYŞLYGY] Set Trading Stop şowsuz boldy: {e}")
+
+
+def open_position(current_price, atr, side):
+    global in_position, position_type, entry_price, stop_loss_price, take_profit_price
+
+    usdt_bal = get_usdt_balance()
+    print(f"\n[BALANS] Balansyňyz: ${usdt_bal:.2f} USDT")
+
+    if usdt_bal < 0.5:
+        print(f"[ÝALŇYŞLYK] Ýeterlik balans ýok: ${usdt_bal:.2f} USDT")
+        return
+
+    trade_margin = usdt_bal * 0.20  # 20% Kapital Tawy (Strict Risk)
+    position_value_usd = trade_margin * int(LEVERAGE)
+
+    MIN_ORDER_VALUE_USD = 5.5
+    if position_value_usd < MIN_ORDER_VALUE_USD:
+        position_value_usd = MIN_ORDER_VALUE_USD
+
+    doge_qty = int(position_value_usd / current_price)
+    sl, tp = calculate_smc_sl_tp(current_price, atr, side)
+    pos_title = "LONG" if side == "Buy" else "SHORT"
 
     try:
         session.place_order(
@@ -166,31 +367,45 @@ def open_position(current_price, atr, side):
             side=side,
             orderType="Market",
             qty=str(doge_qty),
-            takeProfit=str(tp),
-            stopLoss=str(sl),
             timeInForce="GoodTillCancel",
         )
 
-        bot_status["in_position"] = True
-        bot_status["position_type"] = pos_title
-        bot_status["entry_price"] = current_price
-        bot_status["stop_loss"] = sl
-        bot_status["take_profit"] = tp
+        time.sleep(1)
+        set_position_sl_tp(side, sl, tp)
+
+        in_position = True
+        position_type = pos_title
+        entry_price = current_price
+        stop_loss_price = sl
+        take_profit_price = tp
+
+        save_position_to_json()
+
+        print("\n" + "=" * 65)
+        print(
+            f"   [>>> {SYMBOL} SMC {position_type} ORDER OPENED ({LEVERAGE}X) <<<]"
+        )
+        print(f"   Giriş Bahasy     : ${current_price:.5f}")
+        print(
+            f"   Möçber (DOGE)    : {doge_qty} DOGE (~${doge_qty * current_price:.2f} USDT)"
+        )
+        print(f"   Stop-Loss (SL)   : ${stop_loss_price:.5f}")
+        print(f"   Take-Profit (TP) : ${take_profit_price:.5f}")
+        print("=" * 65 + "\n")
+
     except Exception as e:
-        print(f"Error opening position: {e}")
+        print(f"\nPozisiýa açmakda ýalňyşlyk: {e}")
 
 
-def close_position(current_price, reason="Signal"):
-    global bot_status
+def close_position(current_price, reason="SMC Invalidation"):
+    global in_position, position_type, entry_price, stop_loss_price, take_profit_price
     try:
         res = session.get_positions(category=CATEGORY, symbol=SYMBOL)
         list_pos = res["result"]["list"]
         for p in list_pos:
             size = float(p["size"])
             if size > 0:
-                close_side = (
-                    "Sell" if bot_status["position_type"] == "LONG" else "Buy"
-                )
+                close_side = "Sell" if position_type == "LONG" else "Buy"
                 session.place_order(
                     category=CATEGORY,
                     symbol=SYMBOL,
@@ -200,107 +415,116 @@ def close_position(current_price, reason="Signal"):
                     reduceOnly=True,
                 )
 
-                if bot_status["position_type"] == "LONG":
-                    pnl = (
-                        (current_price - bot_status["entry_price"])
-                        / bot_status["entry_price"]
-                    ) * 100 * 10
+                lev_num = int(LEVERAGE)
+                if position_type == "LONG":
+                    profit_pct = (
+                        (current_price - entry_price) / entry_price
+                    ) * 100 * lev_num
                 else:
-                    pnl = (
-                        (bot_status["entry_price"] - current_price)
-                        / bot_status["entry_price"]
-                    ) * 100 * 10
+                    profit_pct = (
+                        (entry_price - current_price) / entry_price
+                    ) * 100 * lev_num
 
-                # Sdelka taryxyna goşmak
-                bot_status["trades_history"].insert(
-                    0,
-                    {
-                        "time": time.strftime("%H:%M:%S"),
-                        "type": bot_status["position_type"],
-                        "entry": bot_status["entry_price"],
-                        "exit": current_price,
-                        "pnl": round(pnl, 2),
-                        "reason": reason,
-                    },
+                usdt_bal = get_usdt_balance()
+                margin_used = usdt_bal * 0.20
+                profit_usdt = margin_used * (profit_pct / 100)
+
+                print("\n" + "=" * 65)
+                print(f"   [>>> {SYMBOL} {position_type} POZISIÝA ÝAPYLDY <<<]")
+                print(f"   Sebäbi           : {reason}")
+                print(f"   Çykyş Bahasy     : ${current_price:.5f}")
+                print(
+                    f"   Netije (P/L)     : ~%{profit_pct:.2f} ({profit_usdt:.2f} USDT)"
+                )
+                print("=" * 65 + "\n")
+
+                log_trade_to_csv(
+                    SYMBOL,
+                    position_type,
+                    entry_price,
+                    current_price,
+                    profit_pct,
+                    profit_usdt,
+                    reason,
                 )
 
-                bot_status["in_position"] = False
-                bot_status["position_type"] = None
-                bot_status["entry_price"] = 0.0
-                bot_status["stop_loss"] = 0.0
-                bot_status["take_profit"] = 0.0
-                bot_status["pnl_pct"] = 0.0
+                in_position = False
+                position_type = None
+                entry_price = 0.0
+                stop_loss_price = 0.0
+                take_profit_price = 0.0
+
+                save_position_to_json()
     except Exception as e:
-        print(f"Error closing position: {e}")
+        print(f"\nPozisiýany ýapmakda ýalňyşlyk: {e}")
 
 
-def bot_loop():
-    """Botyň arka fonda bökdençsiz işleýän döwresi."""
-    global bot_status
-    while True:
-        try:
-            current_price, rsi, atr, long_signal, short_signal, state = (
-                analyze_market()
-            )
+# ==========================================
+# 4. MAIN LOOP (FULL TERMINAL DASHBOARD)
+# ==========================================
+print("=========================================================")
+print(f"   {SYMBOL} SMC Multi-Timeframe Engine (20X LEVERAGE)")
+print("=========================================================\n")
 
-            bot_status["current_price"] = current_price
-            bot_status["rsi"] = round(rsi, 1)
-            bot_status["state"] = state
+init_csv_file()
+load_position_from_json()
 
-            if bot_status["in_position"]:
-                if bot_status["position_type"] == "LONG":
-                    pnl = (
-                        (current_price - bot_status["entry_price"])
-                        / bot_status["entry_price"]
-                    ) * 100 * 10
-                else:
-                    pnl = (
-                        (bot_status["entry_price"] - current_price)
-                        / bot_status["entry_price"]
-                    ) * 100 * 10
-                bot_status["pnl_pct"] = round(pnl, 2)
+step = 1
+while True:
+    try:
+        check_real_position()
 
-                if (
-                    bot_status["position_type"] == "LONG"
-                    and short_signal
-                ):
-                    close_position(current_price, reason="Aşak Trend Signaly")
-                elif (
-                    bot_status["position_type"] == "SHORT"
-                    and long_signal
-                ):
-                    close_position(
-                        current_price, reason="Ýokary Trend Signaly"
-                    )
+        (
+            current_price,
+            atr,
+            long_signal,
+            short_signal,
+            state,
+            details,
+        ) = analyze_smc_setup()
 
+        if current_price is None:
+            time.sleep(5)
+            continue
+
+        lev_num = int(LEVERAGE)
+        if in_position:
+            if position_type == "LONG":
+                profit_pct = (
+                    (current_price - entry_price) / entry_price
+                ) * 100 * lev_num
             else:
-                if long_signal:
-                    open_position(current_price, atr, side="Buy")
-                elif short_signal:
-                    open_position(current_price, atr, side="Sell")
+                profit_pct = (
+                    (entry_price - current_price) / entry_price
+                ) * 100 * lev_num
+            pos_info = f"IN {position_type} | Entry: ${entry_price:.5f} | SL: ${stop_loss_price:.5f} | TP: ${take_profit_price:.5f} | P/L: {profit_pct:.2f}%"
+        else:
+            pos_info = "DISCIPLINED WAIT"
 
-            time.sleep(3)
-        except Exception as e:
-            print(f"Loop Exception: {e}")
-            time.sleep(3)
+        # Detailed Terminal Output
+        print(f"\n--- [ ÄDIM #{step} | {datetime.now().strftime('%H:%M:%S')} ] ---")
+        print(f"BAHA: ${current_price:.5f} | STATUS: {state}")
+        print(f"1H Trend: {details.get('htf_trend')} | ATR: {atr:.5f} | Vol High: {details.get('high_vol')}")
+        print(f"Swing High: ${details.get('swing_high'):.5f} | Swing Low: ${details.get('swing_low'):.5f}")
+        print(f"Bullish Conditions -> BOS: {details.get('bos_bull')} | FVG: {details.get('fvg_bull')} | OB: {details.get('ob_bull')}")
+        print(f"Bearish Conditions -> BOS: {details.get('bos_bear')} | FVG: {details.get('fvg_bear')} | OB: {details.get('ob_bear')}")
+        print(f"Pozisiýa Ýagdaýy: {pos_info}")
 
+        if not in_position:
+            if long_signal:
+                open_position(current_price, atr, side="Buy")
+            elif short_signal:
+                open_position(current_price, atr, side="Sell")
 
-# Boty aýratyn Thread hökmünde başlatmak
-threading.Thread(target=bot_loop, daemon=True).start()
+        elif in_position:
+            if position_type == "LONG" and short_signal:
+                close_position(current_price, reason="SMC Bearish Structure Shift")
+            elif position_type == "SHORT" and long_signal:
+                close_position(current_price, reason="SMC Bullish Structure Shift")
 
+        step += 1
+        time.sleep(10)  # Terminal maglumatlary 10 sekuntda bir täzelenýär
 
-# ==========================================
-# FLASK WEB ROUTELARY
-# ==========================================
-@app.route("/")
-def index():
-    return render_template("index.html")
-
-
-@app.route("/api/data")
-def get_data():
-    return jsonify(bot_status)
-
-
-if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000)
+    except Exception as e:
+        print(f"Sikl ýalňyşlygy: {e}")
+        time.sleep(5)
